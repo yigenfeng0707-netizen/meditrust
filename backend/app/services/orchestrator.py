@@ -117,6 +117,15 @@ class Orchestrator:
         },
     }
 
+    # P4 医疗合规·降级透明性：降级运行（LLM 不可用）时所有回答必须携带的声明。
+    # fail-soft 不等于对用户透明——患者需要知道当前回答不是 AI 生成的医学分析。
+    DEMO_OFFLINE_NOTICE = "【演示模式】当前为离线演示，回答由规则引擎生成，不构成医学建议。"
+    DEGRADED_NOTICE = (
+        "【服务降级】AI 服务当前不可用，以下内容由规则引擎降级生成，"
+        "不构成医学建议，请稍后重试或咨询专业医师。"
+    )
+    _DEGRADED_ANSWER_KEYS = ("answer", "response", "text", "reply", "content", "message")
+
     def __init__(self):
         """初始化编排器，懒加载 LLM 和知识库服务"""
         self._llm: LLMService | None = None
@@ -128,6 +137,29 @@ class Orchestrator:
         self._active_flows: dict[str, str] = {}
         # user_id -> 最近一次确认路由的智能体，用于追问/细节类消息的连续性路由
         self._last_agent: dict[str, str] = {}
+
+    def _degraded_notice(self) -> str | None:
+        """降级运行时返回应附加的声明文案，非降级返回 None。
+
+        判定口径与 initialize_services 一致：LLM 初始化失败/离线即降级；
+        知识库单独失败不影响回答的 AI 生成属性，不触发声明。
+        """
+        if self._services_initialized and self._llm is None:
+            return self.DEMO_OFFLINE_NOTICE if settings.DEMO_OFFLINE else self.DEGRADED_NOTICE
+        return None
+
+    def _flag_degraded(self, result: Any) -> Any:
+        """给降级运行的智能体返回加"服务受限"标识 + degraded 字段（医疗合规透明性）。"""
+        notice = self._degraded_notice()
+        if notice is None or not isinstance(result, dict):
+            return result
+        flagged = dict(result)
+        flagged["degraded"] = True
+        for key in self._DEGRADED_ANSWER_KEYS:
+            value = flagged.get(key)
+            if isinstance(value, str) and notice not in value:
+                flagged[key] = f"{notice}\n\n{value}"
+        return flagged
 
     async def initialize_services(self) -> None:
         """初始化 LLM 和知识库服务
@@ -461,13 +493,13 @@ class Orchestrator:
 
         # 若所有 Agent 都超时/失败，用兜底
         if not agent_results:
-            return {
+            return self._flag_degraded({
                 "response": "抱歉，智能体处理超时，请稍后重试或简化您的问题。",
                 "data": {"agents_invoked": [], "multi_agent": True, "timeout_fallback": True},
                 "agents_invoked": [],
                 "multi_agent": True,
                 "intent_weights": [{"intent": i, "weight": round(w, 2)} for i, w in intents],
-            }
+            })
 
         # 结果融合（带超时保护，超时降级到拼接；在线模式融合生成同样需要 20–55s，预算 90s）
         try:
@@ -484,12 +516,12 @@ class Orchestrator:
             logger.warning("LLM 融合返回非结构化结果，降级拼接")
             fused = self._fuse_fallback(intents, agent_results)
 
-        return {
+        return self._flag_degraded({
             **fused,
             "agents_invoked": list(agent_results.keys()),
             "multi_agent": True,
             "intent_weights": [{"intent": i, "weight": round(w, 2)} for i, w in intents],
-        }
+        })
 
     def _fuse_fallback(self, intents: list[tuple[str, float]],
                        agent_results: dict[str, dict]) -> dict[str, Any]:
@@ -598,30 +630,33 @@ class Orchestrator:
 
         # 根据智能体类型分发
         if agent_type == "governance":
-            return await self._handle_governance_agent(message)
+            result = await self._handle_governance_agent(message)
         elif agent_type == "policy":
-            return await self._handle_policy_agent(message, user_profile)
+            result = await self._handle_policy_agent(message, user_profile)
         elif agent_type == "health_profile":
-            return await self._handle_health_agent(message, user_id, user_profile)
+            result = await self._handle_health_agent(message, user_id, user_profile)
         elif agent_type == "coverage":
-            return await self._handle_coverage_agent(message, user_profile, extra_context)
+            result = await self._handle_coverage_agent(message, user_profile, extra_context)
         elif agent_type == "eeg":
-            return await self._handle_eeg_agent(message, user_id, user_profile)
+            result = await self._handle_eeg_agent(message, user_id, user_profile)
         elif agent_type == "imaging":
-            return await self._handle_imaging_agent(message, user_id, user_profile)
+            result = await self._handle_imaging_agent(message, user_id, user_profile)
         elif agent_type == "body":
-            return await self._handle_body_agent(message, user_id, user_profile, extra_context=extra_context)
+            result = await self._handle_body_agent(message, user_id, user_profile, extra_context=extra_context)
         elif agent_type == "data":
-            return await self._handle_data_agent(message, user_id, user_profile)
+            result = await self._handle_data_agent(message, user_id, user_profile)
         elif agent_type == "drug":
-            return await self._handle_drug_agent(message, user_id, user_profile)
+            result = await self._handle_drug_agent(message, user_id, user_profile)
         elif agent_type == "cancer":
-            return await self._handle_cancer_agent(message, user_id, user_profile)
+            result = await self._handle_cancer_agent(message, user_id, user_profile)
         elif agent_type == "general":
-            return await self._handle_general_agent(message, user_profile)
+            result = await self._handle_general_agent(message, user_profile)
         else:
             # claims / security 等暂时使用 LLM 或 mock
-            return await self._handle_generic_agent(agent_type, message, user_profile, extra_context)
+            result = await self._handle_generic_agent(agent_type, message, user_profile, extra_context)
+
+        # P4 医疗合规：统一出口——降级运行的回答必须带"服务受限"声明（fail-soft 对患者透明）
+        return self._flag_degraded(result)
 
     async def _handle_cancer_agent(self, message: str, user_id: str | None = None,
                                    user_profile: dict | None = None) -> dict[str, Any]:

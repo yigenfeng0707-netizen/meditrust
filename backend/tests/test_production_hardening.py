@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.config import production_config_problems, settings  # noqa: E402
 from app.services.data_lake import engine as de  # noqa: E402
+from app.services.orchestrator import Orchestrator  # noqa: E402
 
 
 # ------------------------------------------------------------------
@@ -67,6 +68,57 @@ def test_production_config_problems_pass_with_real_config(monkeypatch):
 def test_demo_mode_config_problems_always_empty():
     """演示模式：恒通过（零摩擦）。"""
     assert production_config_problems() == []
+
+
+# ------------------------------------------------------------------
+# 1b. P4 医疗合规：降级回答的服务受限标识
+# ------------------------------------------------------------------
+
+def _orchestrator_degraded(orchestrator):
+    """构造降级运行状态：已初始化但 LLM 不可用。"""
+    orchestrator._services_initialized = True
+    orchestrator._llm = None
+    return orchestrator
+
+
+def test_degraded_notice_when_llm_unavailable(monkeypatch):
+    """LLM 不可用时，降级声明出现；正常运行时无声明。"""
+    monkeypatch.setattr(settings, "DEMO_OFFLINE", False)
+    orch = _orchestrator_degraded(Orchestrator())
+    assert orch._degraded_notice() == Orchestrator.DEGRADED_NOTICE
+    # 正常运行（LLM 可用）无声明
+    orch._llm = object()
+    assert orch._degraded_notice() is None
+
+
+def test_degraded_notice_demo_offline_uses_demo_wording(monkeypatch):
+    """离线演示模式用"演示模式"措辞，而非"服务降级"。"""
+    monkeypatch.setattr(settings, "DEMO_OFFLINE", True)
+    orch = _orchestrator_degraded(Orchestrator())
+    assert orch._degraded_notice() == Orchestrator.DEMO_OFFLINE_NOTICE
+
+
+def test_flag_degraded_adds_notice_and_flag():
+    """降级运行的返回被注入声明文本与 degraded=True；正常运行原样透传。"""
+    orch = _orchestrator_degraded(Orchestrator())
+    result = {"answer": "您的健康评分70分。", "data": {}}
+    flagged = orch._flag_degraded(result)
+    assert flagged["degraded"] is True
+    assert orch.DEGRADED_NOTICE in flagged["answer"]
+    assert flagged["answer"].endswith("您的健康评分70分。")
+    # 非降级运行：原样透传
+    orch._llm = object()
+    result2 = {"answer": "正常回答", "data": {}}
+    assert orch._flag_degraded(result2) == result2
+
+
+def test_flag_degraded_skips_non_dict_and_repeated_notices():
+    """非 dict 结果原样返回；重复调用不叠加多次声明。"""
+    orch = _orchestrator_degraded(Orchestrator())
+    assert orch._flag_degraded("plain string") == "plain string"
+    flagged = orch._flag_degraded({"answer": "内容"})
+    flagged = orch._flag_degraded(flagged)
+    assert flagged["answer"].count(orch.DEGRADED_NOTICE) == 1
 
 
 # ------------------------------------------------------------------
