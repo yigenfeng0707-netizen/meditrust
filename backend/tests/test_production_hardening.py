@@ -98,8 +98,9 @@ def test_degraded_notice_demo_offline_uses_demo_wording(monkeypatch):
     assert orch._degraded_notice() == Orchestrator.DEMO_OFFLINE_NOTICE
 
 
-def test_flag_degraded_adds_notice_and_flag():
+def test_flag_degraded_adds_notice_and_flag(monkeypatch):
     """降级运行的返回被注入声明文本与 degraded=True；正常运行原样透传。"""
+    monkeypatch.setattr(settings, "DEMO_OFFLINE", False)
     orch = _orchestrator_degraded(Orchestrator())
     result = {"answer": "您的健康评分70分。", "data": {}}
     flagged = orch._flag_degraded(result)
@@ -112,8 +113,9 @@ def test_flag_degraded_adds_notice_and_flag():
     assert orch._flag_degraded(result2) == result2
 
 
-def test_flag_degraded_skips_non_dict_and_repeated_notices():
+def test_flag_degraded_skips_non_dict_and_repeated_notices(monkeypatch):
     """非 dict 结果原样返回；重复调用不叠加多次声明。"""
+    monkeypatch.setattr(settings, "DEMO_OFFLINE", False)
     orch = _orchestrator_degraded(Orchestrator())
     assert orch._flag_degraded("plain string") == "plain string"
     flagged = orch._flag_degraded({"answer": "内容"})
